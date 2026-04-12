@@ -42,7 +42,7 @@ export function Header({ variant = "default" }: HeaderProps) {
           <nav className="hidden md:flex items-center gap-1">
             {[
               { to: "/", label: "Dashboard" },
-              { to: "/subscription", label: "Subscriptions" },
+              { to: "/my-subscription", label: "MySubscribe" },
               { to: "/plans", label: "Plans" },
             ].map(({ to, label }) => (
               <NavLink

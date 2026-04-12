@@ -8,7 +8,8 @@
       "Bash(pnpm install:*)",
       "Bash(wrangler deploy:*)",
       "Read(//c/Users/baimi/OneDrive/Documents/A-project/**)",
-      "Bash(wrangler secret:*)"
+      "Bash(wrangler secret:*)",
+      "mcp__context7__query-docs"
     ]
   }
 }

@@ -1,10 +1,12 @@
 /// <reference types="@cloudflare/workers-types" />
 import { Hono } from "hono";
-import { eq } from "drizzle-orm";
+import { eq, and, ilike } from "drizzle-orm";
 import {
   createDb,
   users,
   orders,
+  subscriptions,
+  customers,
   getPlanById,
   createSubscription,
   getActiveSubscriptionByUserId,
@@ -13,14 +15,22 @@ import {
   getOrdersByUserId,
   insertAuditLog,
 } from "@payflow/db";
-import { generateIdempotencyKey } from "@payflow/utils";
+import {
+  generateIdempotencyKey,
+  createCustomer,
+  createRecurringPlan,
+  cancelRecurringPlan,
+  XenditError,
+} from "@payflow/utils";
 
 type Env = {
   Bindings: {
-    // Connection string database (Neon/Postgres)
     DATABASE_URL: string;
-    // Queue untuk proses pembayaran subscription (invoice dibuat oleh payment-worker)
+    XENDIT_SECRET_KEY: string;
+    // Masih dipakai oleh POST /subscriptions (flow lama) dan upgrade
     PAYMENT_QUEUE: Queue;
+    // URL frontend (misal: https://your-app.pages.dev atau http://localhost:5173)
+    FRONTEND_URL: string;
   };
 };
 
@@ -29,6 +39,30 @@ type Env = {
 // - fetch status subscription + billing history
 // - upgrade/downgrade/cancel
 const app = new Hono<Env>();
+
+// ─── GET /subscriptions/by-email?email=xxx ───────────────────────────────────
+// Lookup subscription aktif berdasarkan email pelanggan (untuk customer-facing page)
+
+app.get("/subscriptions/by-email", async (c) => {
+  const email = c.req.query("email")?.trim().toLowerCase();
+  if (!email) {
+    return c.json({ error: { code: "INVALID_INPUT", message: "email is required" } }, 400);
+  }
+  try {
+    const db = createDb(c.env.DATABASE_URL);
+    const user = await db.query.users.findFirst({ where: eq(users.email, email) });
+    if (!user) return c.json({ data: null });
+
+    const subscription = await getActiveSubscriptionByUserId(db, user.id);
+    if (!subscription) return c.json({ data: null });
+
+    const plan = await getPlanById(db, subscription.planId);
+    return c.json({ data: { subscription, plan } });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Unknown error";
+    return c.json({ error: { code: "INTERNAL_ERROR", message } }, 500);
+  }
+});
 
 // ─── GET /subscriptions/user/:userId ─────────────────────────────────────────
 
@@ -299,6 +333,200 @@ app.post("/subscriptions/:id/downgrade", async (c) => {
   }
 });
 
+// ─── POST /subscriptions/subscribe-by-customer ───────────────────────────────
+// Subscribe menggunakan nama + email pelanggan (bukan userId).
+// Dipakai dari PlansPage: user input nama + email, backend validasi ke tabel customers,
+// lalu cari/buat user di tabel users, kemudian proses subscription seperti biasa.
+
+app.post("/subscriptions/subscribe-by-customer", async (c) => {
+  try {
+    const body = await c.req.json<{ name: string; email: string; planId: string }>();
+
+    if (!body.name?.trim() || !body.email?.trim() || !body.planId) {
+      return c.json(
+        { error: { code: "INVALID_INPUT", message: "name, email, and planId are required" } },
+        400
+      );
+    }
+
+    const db = createDb(c.env.DATABASE_URL);
+    const email = body.email.trim().toLowerCase();
+    const name = body.name.trim();
+
+    // 1. Validasi: customer harus ada di DB dengan nama + email yang cocok
+    const [customer] = await db
+      .select()
+      .from(customers)
+      .where(and(ilike(customers.name, name), ilike(customers.email, email)));
+
+    if (!customer) {
+      return c.json(
+        { error: { code: "CUSTOMER_NOT_FOUND", message: "Pelanggan tidak ditemukan. Silakan daftar terlebih dahulu." } },
+        404
+      );
+    }
+
+    // 2. Cari user berdasarkan email; jika belum ada, buat otomatis dari data customer
+    let user = await db.query.users.findFirst({ where: ilike(users.email, email) });
+
+    if (!user) {
+      const [newUser] = await db
+        .insert(users)
+        .values({ email: customer.email!, fullName: customer.name })
+        .returning();
+      user = newUser;
+    }
+
+    // 3. Validasi plan
+    const plan = await getPlanById(db, body.planId);
+    if (!plan) {
+      return c.json({ error: { code: "NOT_FOUND", message: "Plan not found" } }, 404);
+    }
+
+    // 4. Cegah double-subscribe
+    const existing = await getActiveSubscriptionByUserId(db, user.id);
+    if (existing) {
+      return c.json(
+        { error: { code: "CONFLICT", message: "Pelanggan sudah memiliki subscription aktif." } },
+        409
+      );
+    }
+
+    const now = new Date();
+
+    // ── Trial flow (DB only, tanpa Xendit) ───────────────────────────────────
+    if (plan.trialDays > 0) {
+      const trialEnd = new Date(now);
+      trialEnd.setDate(trialEnd.getDate() + plan.trialDays);
+
+      const sub = await createSubscription(db, {
+        userId: user.id,
+        planId: body.planId,
+        status: "trialing",
+        currentPeriodStart: now.toISOString(),
+        currentPeriodEnd: trialEnd.toISOString(),
+        trialStart: now.toISOString(),
+        trialEnd: trialEnd.toISOString(),
+        renewsAt: trialEnd.toISOString(),
+      });
+
+      await insertAuditLog(db, {
+        entityType: "subscription",
+        entityId: sub.id,
+        action: "created",
+        oldStatus: "",
+        newStatus: "trialing",
+        source: "api",
+      });
+
+      return c.json({ data: { subscription: sub, paymentUrl: null, planName: plan.name } }, 201);
+    }
+
+    // ── Paid flow: Xendit Recurring Payments ─────────────────────────────────
+    // Step 1: pastikan customer punya xenditCustomerId.
+    // Customer dibuat via /customers/new yang sudah daftarkan ke Xendit otomatis.
+    // Jika belum (edge case), daftarkan sekarang.
+    let xenditCustomerId = customer.xenditCustomerId;
+    if (!xenditCustomerId) {
+      const xenditCust = await createCustomer(c.env.XENDIT_SECRET_KEY, {
+        reference_id: customer.id,
+        type: customer.type,
+        ...(customer.type === "INDIVIDUAL"
+          ? { individual_detail: { given_names: customer.name } }
+          : { business_detail: { business_name: customer.name } }),
+        ...(customer.email ? { email: customer.email } : {}),
+      });
+      xenditCustomerId = xenditCust.id;
+      await db
+        .update(customers)
+        .set({ xenditCustomerId, updatedAt: new Date().toISOString() })
+        .where(eq(customers.id, customer.id));
+    }
+
+    // Step 2: buat subscription di DB dulu (status past_due) untuk dapat sub.id
+    const periodEnd = new Date(now);
+    if (plan.billingCycle === "monthly") {
+      periodEnd.setMonth(periodEnd.getMonth() + 1);
+    } else if (plan.billingCycle === "biweekly") {
+      periodEnd.setDate(periodEnd.getDate() + 14);
+    } else {
+      periodEnd.setFullYear(periodEnd.getFullYear() + 1);
+    }
+
+    const sub = await createSubscription(db, {
+      userId: user.id,
+      planId: body.planId,
+      status: "past_due",
+      currentPeriodStart: now.toISOString(),
+      currentPeriodEnd: periodEnd.toISOString(),
+      renewsAt: periodEnd.toISOString(),
+    });
+
+    // Step 3: buat Xendit Recurring Plan, gunakan sub.id sebagai reference_id
+    let paymentUrl: string | null = null;
+    try {
+      const xenditInterval =
+        plan.billingCycle === "monthly" ? { interval: "MONTH" as const, interval_count: 1 } :
+        plan.billingCycle === "biweekly" ? { interval: "DAY" as const, interval_count: 14 } :
+        { interval: "YEAR" as const, interval_count: 1 };
+
+      const recurringPlan = await createRecurringPlan(c.env.XENDIT_SECRET_KEY, {
+        reference_id: sub.id,
+        customer_id: xenditCustomerId,
+        recurring_action: "PAYMENT",
+        currency: plan.currency,
+        amount: Number(plan.price),
+        schedule: {
+          reference_id: `sched-${sub.id}`,
+          ...xenditInterval,
+          anchor_date: now.toISOString(),
+        },
+        payment_methods: [],
+        failed_cycle_action: "RESUME",
+        success_return_url: `${c.env.FRONTEND_URL}/my-subscription`,
+        failure_return_url: `${c.env.FRONTEND_URL}/my-subscription`,
+        description: `${plan.name} – ${plan.billingCycle} subscription`,
+      });
+
+      // URL pembayaran pertama ada di actions[0].url
+      paymentUrl = recurringPlan.actions?.[0]?.url ?? null;
+
+      // Step 4: simpan xenditRecurringPlanId + paymentUrl ke subscription
+      // Status diset active karena plan Xendit berhasil dibuat dan eWallet akan segera di-link.
+      // Status akan diupdate ulang oleh webhook saat cycle pertama SUCCEEDED/FAILED.
+      await updateSubscription(db, sub.id, {
+        xenditRecurringPlanId: recurringPlan.id,
+        metadata: { payment_url: paymentUrl },
+        status: "active",
+      });
+    } catch (xenditErr) {
+      // Jika Xendit gagal, hapus subscription yg baru dibuat agar tidak orphan
+      await db.delete(subscriptions).where(eq(subscriptions.id, sub.id));
+      if (xenditErr instanceof XenditError) {
+        return c.json(
+          { error: { code: xenditErr.errorCode, message: xenditErr.message } },
+          422
+        );
+      }
+      throw xenditErr;
+    }
+
+    await insertAuditLog(db, {
+      entityType: "subscription",
+      entityId: sub.id,
+      action: "created",
+      oldStatus: "",
+      newStatus: "past_due",
+      source: "api",
+    });
+
+    return c.json({ data: { subscription: sub, paymentUrl, planName: plan.name } }, 201);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Unknown error";
+    return c.json({ error: { code: "INTERNAL_ERROR", message } }, 500);
+  }
+});
+
 // ─── POST /subscriptions/:id/cancel ──────────────────────────────────────────
 
 app.post("/subscriptions/:id/cancel", async (c) => {
@@ -318,11 +546,24 @@ app.post("/subscriptions/:id/cancel", async (c) => {
       );
     }
 
-    // Cancel = set cancelAtPeriodEnd sehingga akses tetap sampai period end
-    await updateSubscription(db, id, {
-      cancelAtPeriodEnd: true,
-      cancelledAt: new Date().toISOString(),
-    });
+    // Jika subscription punya Xendit Recurring Plan, cancel di Xendit dulu
+    // agar tidak ada tagihan otomatis di periode berikutnya.
+    if (sub.xenditRecurringPlanId) {
+      try {
+        await cancelRecurringPlan(c.env.XENDIT_SECRET_KEY, sub.xenditRecurringPlanId);
+      } catch (xenditErr) {
+        // Log error tapi tetap lanjut cancel di DB — jangan block user karena Xendit error
+        console.error("[subscriptions] Xendit cancel recurring plan error:", xenditErr);
+      }
+    }
+
+    // past_due = pembayaran belum pernah berhasil → langsung cancel, tidak ada grace period
+    // active/trialing = sudah bayar → beri akses hingga akhir periode (cancelAtPeriodEnd)
+    const isPastDue = sub.status === "past_due";
+    await updateSubscription(db, id, isPastDue
+      ? { status: "cancelled", cancelledAt: new Date().toISOString() }
+      : { cancelAtPeriodEnd: true, cancelledAt: new Date().toISOString() }
+    );
 
     await insertAuditLog(db, {
       entityType: "subscription",
@@ -333,7 +574,10 @@ app.post("/subscriptions/:id/cancel", async (c) => {
       source: "api",
     });
 
-    return c.json({ data: { subscriptionId: id, accessUntil: sub.currentPeriodEnd } });
+    return c.json({ data: {
+      subscriptionId: id,
+      accessUntil: isPastDue ? null : sub.currentPeriodEnd,
+    } });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unknown error";
     return c.json({ error: { code: "INTERNAL_ERROR", message } }, 500);
