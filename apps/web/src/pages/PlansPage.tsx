@@ -14,7 +14,7 @@ interface Plan {
   description: string | null;
   price: string;
   currency: string;
-  billingCycle: "monthly" | "yearly";
+  billingCycle: "monthly" | "yearly" | "biweekly";
   trialDays: number;
   isActive: boolean;
   metadata: unknown;
@@ -47,6 +47,13 @@ function formatPrice(price: string, currency: string) {
   }).format(Number(price));
 }
 
+function formatCycleLabel(billingCycle: string) {
+  if (billingCycle === "monthly") return "/bln";
+  if (billingCycle === "biweekly") return "/14 hari";
+  if (billingCycle === "yearly") return "/thn";
+  return `/${billingCycle}`;
+}
+
 export function PlansPage() {
   const [billing, setBilling] = useState<"monthly" | "yearly">("monthly");
   const [openFaq, setOpenFaq] = useState<number | null>(0);
@@ -59,7 +66,8 @@ export function PlansPage() {
 
   // Subscribe modal state
   const [modalPlan, setModalPlan] = useState<Plan | null>(null);
-  const [userId, setUserId] = useState(() => localStorage.getItem("payflow_user_id") ?? "");
+  const [subName, setSubName] = useState("");
+  const [subEmail, setSubEmail] = useState("");
   const [subscribing, setSubscribing] = useState(false);
   const [subscribeError, setSubscribeError] = useState<string | null>(null);
 
@@ -75,42 +83,57 @@ export function PlansPage() {
       .finally(() => setLoadingPlans(false));
   }, []);
 
-  const visiblePlans = plans.filter((p) => p.billingCycle === billing);
+  const visiblePlans = plans.filter((p) =>
+    billing === "monthly"
+      ? p.billingCycle === "monthly" || p.billingCycle === "biweekly"
+      : p.billingCycle === billing
+  );
 
   async function handleSubscribe() {
     if (!modalPlan) return;
-    const uid = userId.trim();
-    if (!uid) {
-      setSubscribeError("Please enter your User ID.");
+    const name = subName.trim();
+    const email = subEmail.trim();
+    if (!name || !email) {
+      setSubscribeError("Nama dan email wajib diisi.");
       return;
     }
     setSubscribing(true);
     setSubscribeError(null);
     try {
-      // Subscribe ke plan:
-      // - kalau plan punya trial -> backend return orderId = null -> langsung ke /subscription
-      // - kalau paid -> backend return orderId -> redirect ke /payment/status/:orderId untuk flow pembayaran
-      const res = await fetch(`${API_BASE}/api/subscriptions`, {
+      // Subscribe via nama + email pelanggan:
+      // - trial plan → orderId null → redirect ke /customers dengan banner sukses
+      // - paid plan  → orderId ada → redirect ke /payment/status/:orderId
+      const res = await fetch(`${API_BASE}/api/subscriptions/subscribe-by-customer`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId: uid, planId: modalPlan.id }),
+        body: JSON.stringify({ name, email, planId: modalPlan.id }),
       });
       const data = await res.json() as {
-        data?: { subscription: { id: string }; orderId: string | null };
-        error?: { message: string };
+        data?: { subscription: { id: string }; paymentUrl: string | null; planName: string };
+        error?: { code: string; message: string };
       };
-      if (!res.ok) throw new Error(data.error?.message ?? "Subscribe failed");
+      if (!res.ok) {
+        if (data.error?.code === "CUSTOMER_NOT_FOUND") {
+          setSubscribeError("__NOT_FOUND__");
+        } else {
+          throw new Error(data.error?.message ?? "Subscribe gagal");
+        }
+        return;
+      }
 
-      localStorage.setItem("payflow_user_id", uid);
       setModalPlan(null);
+      setSubName("");
+      setSubEmail("");
 
-      if (data.data?.orderId) {
-        navigate(`/payment/status/${data.data.orderId}`);
+      if (data.data?.paymentUrl) {
+        // Paid plan → redirect ke halaman pembayaran Xendit (Recurring Plan first invoice)
+        window.location.href = data.data.paymentUrl;
       } else {
-        navigate("/subscription");
+        // Trial plan → redirect ke halaman subscription dengan banner sukses
+        navigate(`/my-subscription?email=${encodeURIComponent(subEmail.trim())}&subscribed=${encodeURIComponent(data.data?.planName ?? "")}`);
       }
     } catch (e) {
-      setSubscribeError(e instanceof Error ? e.message : "Subscribe failed");
+      setSubscribeError(e instanceof Error ? e.message : "Subscribe gagal");
     } finally {
       setSubscribing(false);
     }
@@ -230,7 +253,7 @@ export function PlansPage() {
                       <span className="text-3xl font-bold font-mono text-on-surface">
                         {formatPrice(plan.price, plan.currency)}
                       </span>
-                      <span className="text-on-surface-variant text-sm">/mo</span>
+                      <span className="text-on-surface-variant text-sm">{formatCycleLabel(plan.billingCycle)}</span>
                     </div>
                     {plan.trialDays > 0 && (
                       <p className="mt-4 text-sm text-on-secondary-container bg-secondary-container/30 inline-block px-3 py-1 rounded-lg font-medium">
@@ -333,7 +356,14 @@ export function PlansPage() {
       {modalPlan && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 px-4"
-          onClick={(e) => { if (e.target === e.currentTarget) setModalPlan(null); }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setModalPlan(null);
+              setSubName("");
+              setSubEmail("");
+              setSubscribeError(null);
+            }
+          }}
         >
           <div className="w-full max-w-md bg-white rounded-3xl p-8 shadow-2xl space-y-5">
             <div>
@@ -344,48 +374,67 @@ export function PlansPage() {
               </p>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-on-surface-variant uppercase tracking-wider">
-                Your User ID
-              </label>
-              <input
-                type="text"
-                value={userId}
-                onChange={(e) => setUserId(e.target.value)}
-                placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                className="w-full border border-gray-200 rounded-xl px-4 py-3 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#16A34A]/40 focus:border-[#16A34A] bg-white transition"
-              />
-              <p className="text-xs text-on-surface-variant">
-                Don't have one?{" "}
-                <button
-                  className="text-primary underline"
-                  onClick={() => { setModalPlan(null); navigate("/checkout"); }}
-                >
-                  Create via checkout first
-                </button>
-              </p>
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-on-surface-variant uppercase tracking-wider">
+                  Nama Lengkap
+                </label>
+                <input
+                  type="text"
+                  value={subName}
+                  onChange={(e) => setSubName(e.target.value)}
+                  placeholder="Masukkan nama lengkap Anda"
+                  className="w-full border border-gray-200 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-[#16A34A]/40 focus:border-[#16A34A] bg-white transition"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-on-surface-variant uppercase tracking-wider">
+                  Email
+                </label>
+                <input
+                  type="email"
+                  value={subEmail}
+                  onChange={(e) => setSubEmail(e.target.value)}
+                  placeholder="Masukkan email Anda"
+                  className="w-full border border-gray-200 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-[#16A34A]/40 focus:border-[#16A34A] bg-white transition"
+                />
+              </div>
             </div>
 
-            {subscribeError && (
+            {subscribeError === "__NOT_FOUND__" ? (
+              <div className="flex items-start gap-2 bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl px-4 py-3">
+                <span className="material-symbols-outlined text-base mt-0.5">person_off</span>
+                <span>
+                  Pelanggan tidak ditemukan.{" "}
+                  <button
+                    className="font-bold underline"
+                    onClick={() => { setModalPlan(null); navigate("/customers/new?returnTo=plans"); }}
+                  >
+                    Daftar sebagai pelanggan
+                  </button>
+                  {" "}terlebih dahulu.
+                </span>
+              </div>
+            ) : subscribeError ? (
               <div className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl px-4 py-3">
                 <span className="material-symbols-outlined text-base mt-0.5">error</span>
                 {subscribeError}
               </div>
-            )}
+            ) : null}
 
             <div className="flex gap-3">
               <button
-                onClick={() => setModalPlan(null)}
+                onClick={() => { setModalPlan(null); setSubName(""); setSubEmail(""); setSubscribeError(null); }}
                 className="flex-1 py-3 rounded-xl border border-gray-200 text-sm font-semibold text-on-surface-variant hover:bg-gray-50 transition"
               >
-                Cancel
+                Batal
               </button>
               <button
                 onClick={handleSubscribe}
                 disabled={subscribing}
                 className="flex-1 py-3 rounded-xl bg-[#16A34A] hover:bg-[#15803d] text-white font-bold text-sm transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {subscribing ? "Processing…" : modalPlan.trialDays > 0 ? "Start Trial" : "Subscribe"}
+                {subscribing ? "Memproses…" : modalPlan.trialDays > 0 ? "Mulai Trial" : "Subscribe"}
               </button>
             </div>
           </div>

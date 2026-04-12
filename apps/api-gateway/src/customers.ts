@@ -177,6 +177,7 @@ app.get("/customers/:id", async (c) => {
       currentPeriodStart: string;
       currentPeriodEnd: string;
       cancelAtPeriodEnd: boolean;
+      metadata: unknown;
     } | null = null;
 
     if (customer.email) {
@@ -190,6 +191,7 @@ app.get("/customers/:id", async (c) => {
             currentPeriodStart: subscriptions.currentPeriodStart,
             currentPeriodEnd: subscriptions.currentPeriodEnd,
             cancelAtPeriodEnd: subscriptions.cancelAtPeriodEnd,
+            metadata: subscriptions.metadata,
           })
           .from(subscriptions)
           .leftJoin(plans, eq(plans.id, subscriptions.planId))

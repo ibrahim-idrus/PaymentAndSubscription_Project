@@ -44,6 +44,7 @@ type CustomerSubscription = {
   currentPeriodStart: string;
   currentPeriodEnd: string;
   cancelAtPeriodEnd: boolean;
+  metadata: { payment_url?: string | null } | null;
 };
 
 const STATUS_LABEL: Record<InvoiceStatus, string> = {
@@ -158,7 +159,10 @@ export function CustomersPage() {
 
   async function handleCancelSubscription() {
     if (!modalSubscription) return;
-    if (!window.confirm("Yakin ingin membatalkan subscription? Akses tetap aktif hingga akhir periode.")) return;
+    const confirmMsg = modalSubscription.subscriptionStatus === "past_due"
+      ? "Yakin ingin membatalkan subscription? Subscription akan langsung dibatalkan."
+      : "Yakin ingin membatalkan subscription? Akses tetap aktif hingga akhir periode.";
+    if (!window.confirm(confirmMsg)) return;
     setCancellingSubscription(true);
     try {
       const res = await fetch(`${API_BASE}/api/subscriptions/${modalSubscription.subscriptionId}/cancel`, {
@@ -204,6 +208,13 @@ export function CustomersPage() {
             >
               <span className="material-symbols-outlined text-base">group</span>
               Pelanggan
+            </button>
+            <button
+              onClick={() => navigate("/plans")}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-semibold text-gray-500 hover:bg-gray-100 hover:text-gray-800 transition"
+            >
+              <span className="material-symbols-outlined text-base">sell</span>
+              Plans
             </button>
           </nav>
         </div>
@@ -334,10 +345,17 @@ export function CustomersPage() {
                 </div>
                 <div className="flex items-center gap-3 shrink-0">
                   {c.planName && (
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#16A34A] bg-green-50 border border-green-200 px-2.5 py-1 rounded-full">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] animate-pulse inline-block" />
-                      {c.planName}
-                    </span>
+                    c.subscriptionStatus === "past_due" ? (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 bg-red-50 border border-red-200 px-2.5 py-1 rounded-full">
+                        <span className="material-symbols-outlined text-xs">warning</span>
+                        {c.planName}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#16A34A] bg-green-50 border border-green-200 px-2.5 py-1 rounded-full">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] animate-pulse inline-block" />
+                        {c.planName}
+                      </span>
+                    )
                   )}
                   <div className="text-right">
                     <p className="text-xs text-gray-400">Invoice</p>
@@ -406,13 +424,18 @@ export function CustomersPage() {
 
               {/* Subscription info */}
               {!loadingInvoices && modalSubscription && (
-                <div className={`border rounded-2xl p-4 space-y-2.5 ${modalSubscription.cancelAtPeriodEnd ? "bg-orange-50 border-orange-200" : "bg-green-50 border-green-200"}`}>
+                <div className={`border rounded-2xl p-4 space-y-2.5 ${modalSubscription.cancelAtPeriodEnd ? "bg-orange-50 border-orange-200" : modalSubscription.subscriptionStatus === "past_due" ? "bg-red-50 border-red-200" : "bg-green-50 border-green-200"}`}>
                   <div className="flex items-center justify-between mb-3">
                     <p className="text-xs font-semibold text-gray-400 uppercase tracking-widest">Subscription</p>
                     {modalSubscription.cancelAtPeriodEnd ? (
                       <span className="inline-flex items-center gap-1 text-xs font-bold text-orange-600 bg-white border border-orange-200 px-2.5 py-0.5 rounded-full">
                         <span className="material-symbols-outlined text-xs">schedule</span>
                         Akan berakhir
+                      </span>
+                    ) : modalSubscription.subscriptionStatus === "past_due" ? (
+                      <span className="inline-flex items-center gap-1 text-xs font-bold text-red-600 bg-white border border-red-200 px-2.5 py-0.5 rounded-full">
+                        <span className="material-symbols-outlined text-xs">warning</span>
+                        Menunggak
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 text-xs font-bold text-[#16A34A] bg-white border border-green-200 px-2.5 py-0.5 rounded-full">
@@ -433,6 +456,17 @@ export function CustomersPage() {
                     <p className="text-xs text-orange-600 pt-1">
                       Akses tetap aktif hingga {formatDate(modalSubscription.currentPeriodEnd)}.
                     </p>
+                  )}
+                  {modalSubscription.subscriptionStatus === "past_due" && modalSubscription.metadata?.payment_url && (
+                    <a
+                      href={modalSubscription.metadata.payment_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-1 w-full flex items-center justify-center gap-2 bg-red-600 hover:bg-red-700 text-white text-xs font-bold px-4 py-2.5 rounded-xl transition active:scale-95"
+                    >
+                      <span className="material-symbols-outlined text-sm">payment</span>
+                      Bayar Sekarang
+                    </a>
                   )}
                 </div>
               )}

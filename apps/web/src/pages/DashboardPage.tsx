@@ -143,6 +143,13 @@ export function DashboardPage() {
               <span className="material-symbols-outlined text-base">group</span>
               Pelanggan
             </button>
+            <button
+              onClick={() => navigate("/plans")}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-semibold text-gray-500 hover:bg-gray-100 hover:text-gray-800 transition"
+            >
+              <span className="material-symbols-outlined text-base">sell</span>
+              Plans
+            </button>
           </nav>
         </div>
       </header>
