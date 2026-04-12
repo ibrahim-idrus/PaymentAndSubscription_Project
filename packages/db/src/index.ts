@@ -13,3 +13,4 @@ export * from "./schema";
 export * from "./queries/orders";
 export * from "./queries/plans";
 export * from "./queries/subscriptions";
+export * from "./queries/customerInvoices";

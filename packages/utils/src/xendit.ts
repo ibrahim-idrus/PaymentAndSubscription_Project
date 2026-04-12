@@ -68,11 +68,29 @@ export interface XenditInvoice {
   updated: string;
 }
 
-/** Input shape for creating a Xendit customer */
+/** Input shape for creating a Xendit customer (v2 API) */
 export interface CreateCustomerInput {
-  reference_id: string;         // Your internal user ID
+  /** Your internal customer ID — must be unique */
+  reference_id: string;
+  /** INDIVIDUAL for perorangan, BUSINESS untuk bisnis */
+  type: "INDIVIDUAL" | "BUSINESS";
+  /** Detail individu — wajib jika type = INDIVIDUAL */
+  individual_detail?: { given_names: string };
+  /** Detail bisnis — wajib jika type = BUSINESS */
+  business_detail?: { business_name: string };
   email?: string;
-  given_names?: string;
+  /** Format E.164, contoh: +6281234567890 */
+  mobile_number?: string;
+}
+
+/** Response shape from Xendit after creating/fetching a customer */
+export interface XenditCustomer {
+  id: string;
+  reference_id: string;
+  type: "INDIVIDUAL" | "BUSINESS";
+  individual_detail?: { given_names: string };
+  business_detail?: { business_name: string };
+  email?: string;
   mobile_number?: string;
 }
 
@@ -105,7 +123,8 @@ async function xenditRequest<T>(
   apiKey: string,
   method: "GET" | "POST" | "PATCH" | "DELETE",
   path: string,
-  body?: unknown
+  body?: unknown,
+  extraHeaders?: Record<string, string>
 ): Promise<T> {
   // Xendit Basic Auth: base64("apiKey:")
   // The colon is important — password is always empty
@@ -116,12 +135,22 @@ async function xenditRequest<T>(
     headers: {
       "Authorization": `Basic ${credentials}`,
       "Content-Type": "application/json",
+      ...extraHeaders,
     },
     body: body ? JSON.stringify(body) : undefined,
   });
 
   // Parse response body regardless of status (errors also return JSON)
-  const data = await response.json() as T | XenditErrorResponse;
+  let data: T | XenditErrorResponse;
+  try {
+    data = await response.json() as T | XenditErrorResponse;
+  } catch {
+    throw new XenditError(
+      `Xendit returned a non-JSON response (HTTP ${response.status})`,
+      "INVALID_RESPONSE",
+      response.status
+    );
+  }
 
   if (!response.ok) {
     // Xendit returns { error_code, message } for all errors
@@ -239,6 +268,99 @@ export async function expireInvoice(
 export async function createCustomer(
   apiKey: string,
   data: CreateCustomerInput
-): Promise<{ id: string; reference_id: string; email?: string }> {
-  return xenditRequest(apiKey, "POST", "/customers", data);
+): Promise<XenditCustomer> {
+  return xenditRequest<XenditCustomer>(apiKey, "POST", "/customers", data, {
+    "api-version": "2020-10-31",
+  });
+}
+
+// ─── Recurring Payments API ───────────────────────────────────────────────────
+
+/** Input shape for creating a Xendit Recurring Payment Plan (v2) */
+export interface CreateRecurringPlanInput {
+  /** Your internal subscription ID — used to correlate webhooks back to your DB */
+  reference_id: string;
+  /** Xendit customer ID (cust_xxx) — required for recurring billing */
+  customer_id?: string;
+  recurring_action: "PAYMENT";
+  currency: string;
+  amount: number;
+  /** Billing schedule — interval MONTH or YEAR */
+  schedule: {
+    reference_id: string;
+    interval: "DAY" | "WEEK" | "MONTH" | "YEAR";
+    interval_count: number;
+    /** ISO 8601 date for first billing anchor (defaults to creation date) */
+    anchor_date?: string;
+  };
+  /**
+   * "FULL_AMOUNT" → Xendit immediately creates the first invoice upon plan creation.
+   * User is redirected to pay via the `actions[0].url` in the response.
+   */
+  immediate_action_type?: "FULL_AMOUNT";
+  /** Empty array = all available payment methods */
+  payment_methods?: unknown[];
+  /** "RESUME" = keep trying on failure; "STOP" = deactivate plan after failure */
+  failed_cycle_action?: "RESUME" | "STOP";
+  description?: string;
+  metadata?: Record<string, unknown>;
+}
+
+/** Response shape from Xendit after creating/fetching a recurring plan */
+export interface XenditRecurringPlan {
+  /** Xendit's recurring plan ID — starts with "recp_" */
+  id: string;
+  reference_id: string;
+  customer_id?: string;
+  recurring_action: string;
+  currency: string;
+  amount: number;
+  status: "ACTIVE" | "INACTIVE" | "PAUSED";
+  /**
+   * Actions array — when immediate_action_type is set, actions[0].url is
+   * the checkout URL to redirect the user to for the first payment.
+   */
+  actions?: Array<{
+    action: string;
+    url: string;
+    url_type: string;
+    method: string;
+  }>;
+}
+
+/**
+ * Create a Xendit Recurring Payment Plan.
+ * This replaces the single-invoice flow for paid subscriptions.
+ *
+ * Flow:
+ * 1. Call createRecurringPlan with immediate_action_type "FULL_AMOUNT"
+ * 2. Xendit creates the first invoice immediately and returns a checkout URL
+ * 3. Redirect user to actions[0].url to pay
+ * 4. Xendit sends recurring_payment.made webhook on success
+ * 5. Subsequent billing happens automatically per the schedule
+ *
+ * @param apiKey - Your Xendit API key
+ * @param data   - Recurring plan details
+ */
+export async function createRecurringPlan(
+  apiKey: string,
+  data: CreateRecurringPlanInput
+): Promise<XenditRecurringPlan> {
+  return xenditRequest<XenditRecurringPlan>(apiKey, "POST", "/recurring/plans", data);
+}
+
+/**
+ * Deactivate (cancel) a Xendit Recurring Plan.
+ * Call this when a user cancels their subscription — stops future charges.
+ *
+ * @param apiKey  - Your Xendit API key
+ * @param planId  - Xendit recurring plan ID (starts with "recp_")
+ */
+export async function cancelRecurringPlan(
+  apiKey: string,
+  planId: string
+): Promise<XenditRecurringPlan> {
+  return xenditRequest<XenditRecurringPlan>(
+    apiKey, "POST", `/recurring/plans/${planId}/deactivate`
+  );
 }

@@ -21,12 +21,14 @@ export {
   deterministicKey,
 } from "./idempotency.js";
 
-// Xendit API: typed client for invoices and customers
+// Xendit API: typed client for invoices, customers, and recurring plans
 export {
   createInvoice,
   getInvoice,
   expireInvoice,
   createCustomer,
+  createRecurringPlan,
+  cancelRecurringPlan,
   XenditError,
 } from "./xendit.js";
 
@@ -34,6 +36,9 @@ export type {
   CreateInvoiceInput,
   XenditInvoice,
   CreateCustomerInput,
+  XenditCustomer,
+  CreateRecurringPlanInput,
+  XenditRecurringPlan,
 } from "./xendit.js";
 
 // ─── Currency helpers ────────────────────────────────────────────────────────

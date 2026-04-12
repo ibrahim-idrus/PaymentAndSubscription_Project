@@ -69,3 +69,16 @@ export async function updateSubscription(
     .set({ ...data, updatedAt: new Date().toISOString() })
     .where(eq(subscriptions.id, id));
 }
+
+// Cari subscription berdasarkan xenditRecurringPlanId — dipakai webhook-worker
+// untuk mengidentifikasi subscription mana yang terkait dengan event recurring Xendit.
+export async function getSubscriptionByXenditRecurringPlanId(
+  db: Db,
+  xenditRecurringPlanId: string
+): Promise<Subscription | null> {
+  const [sub] = await db
+    .select()
+    .from(subscriptions)
+    .where(eq(subscriptions.xenditRecurringPlanId, xenditRecurringPlanId));
+  return sub ?? null;
+}
