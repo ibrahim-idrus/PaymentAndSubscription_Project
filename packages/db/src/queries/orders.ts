@@ -66,15 +66,16 @@ export async function insertWebhookEvent(
   db: Db,
   data: {
     id: string;
-    type: "invoice.paid" | "invoice.expired" | "invoice.payment_failed";
-    xenditInvoiceId: string;
+    type: "invoice.paid" | "invoice.expired" | "invoice.payment_failed"
+        | "recurring_payment.made" | "recurring_payment.missed" | "recurring_payment.failed";
+    xenditInvoiceId?: string | null;
     payload: unknown;
   }
 ): Promise<void> {
   await db.insert(webhookEvents).values({
     id: data.id,
     type: data.type,
-    xenditInvoiceId: data.xenditInvoiceId,
+    xenditInvoiceId: data.xenditInvoiceId ?? null,
     payload: data.payload,
   });
 }

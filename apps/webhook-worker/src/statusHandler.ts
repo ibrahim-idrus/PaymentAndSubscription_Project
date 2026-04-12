@@ -8,6 +8,9 @@ import {
   insertAuditLog,
   getCustomerInvoiceByXenditId,
   updateCustomerInvoiceStatus,
+  getSubscriptionByXenditRecurringPlanId,
+  updateSubscription,
+  getPlanById,
 } from "@payflow/db";
 import { verifyXenditWebhook } from "@payflow/utils";
 
@@ -23,17 +26,25 @@ type Env = {
   };
 };
 
-// Bentuk payload webhook invoice dari Xendit (kita pakai sebagian field saja)
+// Bentuk payload webhook invoice dari Xendit
 type XenditBody = {
-  // invoice id (unik per invoice) - dipakai untuk mapping ke orders.xenditInvoiceId
   id: string;
-  // status invoice dari Xendit
   status: "PAID" | "EXPIRED" | "FAILED" | string;
-  // external_id (di sistem ini = idempotency key order, dibuat saat checkout)
   external_id: string;
   amount?: number;
   paid_at?: string;
   payer_email?: string;
+  [key: string]: unknown;
+};
+
+// Bentuk payload webhook recurring payment dari Xendit
+// Dikirim saat ada siklus pembayaran recurring (berhasil/gagal/terlewat)
+type XenditRecurringBody = {
+  id: string;                  // Cycle payment ID (unik per siklus)
+  recurring_plan_id: string;   // ID recurring plan (recp_xxx) → map ke subscriptions.xenditRecurringPlanId
+  status: "SUCCEEDED" | "FAILED" | "MISSED" | string;
+  amount?: number;
+  currency?: string;
   [key: string]: unknown;
 };
 
@@ -64,12 +75,93 @@ app.post("/webhook/xendit", async (c) => {
     return c.json({ error: "Unauthorized" }, 401);
   }
 
-  // Step 2 — Parse body
-  const body = await c.req.json<XenditBody>();
+  // Step 2 — Parse body (bisa berupa invoice event atau recurring payment event)
+  const body = await c.req.json<XenditBody & Partial<XenditRecurringBody>>();
   console.log("[statusHandler] Received event:", body.id, body.status);
 
   const db = createDb(c.env.DATABASE_URL);
 
+  // ── Recurring Payment Webhook ────────────────────────────────────────────
+  // Dibedakan dari invoice webhook dengan keberadaan field `recurring_plan_id`.
+  if (body.recurring_plan_id) {
+    const rb = body as XenditRecurringBody;
+
+    const eventType =
+      rb.status === "SUCCEEDED"
+        ? "recurring_payment.made"
+        : rb.status === "MISSED"
+        ? "recurring_payment.missed"
+        : "recurring_payment.failed";
+
+    // Deduplication — gunakan cycle payment id sebagai primary key
+    try {
+      await insertWebhookEvent(db, { id: rb.id, type: eventType, payload: rb });
+    } catch {
+      console.log("[statusHandler] Duplicate recurring event skipped:", rb.id);
+      return c.json({ ok: true });
+    }
+
+    // Cari subscription berdasarkan xenditRecurringPlanId
+    const sub = await getSubscriptionByXenditRecurringPlanId(db, rb.recurring_plan_id);
+    if (!sub) {
+      console.error("[statusHandler] No subscription for recurring plan:", rb.recurring_plan_id);
+      return c.json({ ok: true });
+    }
+
+    if (rb.status === "SUCCEEDED") {
+      // Hitung periode baru berdasarkan billing cycle plan
+      const now = new Date();
+      const plan = await getPlanById(db, sub.planId);
+      const periodEnd = new Date(now);
+      if (plan?.billingCycle === "monthly") {
+        periodEnd.setMonth(periodEnd.getMonth() + 1);
+      } else if (plan?.billingCycle === "biweekly") {
+        periodEnd.setDate(periodEnd.getDate() + 14);
+      } else {
+        periodEnd.setFullYear(periodEnd.getFullYear() + 1);
+      }
+
+      await updateSubscription(db, sub.id, {
+        status: "active",
+        currentPeriodStart: now.toISOString(),
+        currentPeriodEnd: periodEnd.toISOString(),
+        renewsAt: periodEnd.toISOString(),
+      });
+
+      await insertAuditLog(db, {
+        entityType: "subscription",
+        entityId: sub.id,
+        action: "renewed",
+        oldStatus: sub.status,
+        newStatus: "active",
+        source: "webhook",
+        webhookEventId: rb.id,
+      });
+
+      await c.env.NOTIFICATION_QUEUE.send({
+        type: "email_subscription_activated",
+        subscriptionId: sub.id,
+        userId: sub.userId,
+      });
+    } else {
+      // FAILED atau MISSED → tandai past_due
+      await updateSubscription(db, sub.id, { status: "past_due" });
+      await insertAuditLog(db, {
+        entityType: "subscription",
+        entityId: sub.id,
+        action: "status_changed",
+        oldStatus: sub.status,
+        newStatus: "past_due",
+        source: "webhook",
+        webhookEventId: rb.id,
+      });
+    }
+
+    console.log(`[statusHandler] Recurring plan ${rb.recurring_plan_id} → ${rb.status}`);
+    return c.json({ ok: true });
+  }
+
+  // ── Invoice Webhook (flow lama) ──────────────────────────────────────────
   // Step 3 — Deduplication / idempotency:
   // Xendit bisa mengirim event yang sama lebih dari sekali, jadi kita simpan event id ke tabel webhook_events.
   try {

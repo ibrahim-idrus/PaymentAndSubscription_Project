@@ -30,7 +30,7 @@ export const auditAction = pgEnum("audit_action", [
 ]);
 
 // Siklus penagihan langganan
-export const billingCycle = pgEnum("billing_cycle", ["monthly", "yearly"]);
+export const billingCycle = pgEnum("billing_cycle", ["monthly", "yearly", "biweekly"]);
 
 // Jenis entitas yang bisa di-audit
 export const entityType = pgEnum("entity_type", [
