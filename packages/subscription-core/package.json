@@ -1,0 +1,16 @@
+{
+  "name": "@payflow/subscription-core",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Pure business logic for subscription management. Zero infrastructure dependencies.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3"
+  }
+}
